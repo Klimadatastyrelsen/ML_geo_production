@@ -83,20 +83,32 @@ def process_images_from_dict(parsed_json):
         model_states=parsed_json.get("model_states"),
         only_use_these_models_index=parsed_json.get("only_use_these_models_index"),
         crs=parsed_json.get("crs", "EPSG:25832"),
+        height_modes=parsed_json.get("height_modes"),
     )
+
+
+def height_mode_for_model(height_modes, idx):
+    """height_modes: None (all models "raw") or one entry per model, "raw" or "ndsm"."""
+    if not height_modes:
+        return "raw"
+    return str(height_modes[idx] or "raw").lower()
 
 def process_images(image_paths, data_folders, channels, bounds, resolution=None, 
                   path_to_labels=None, remove_matching_label=False,
                   patch_size=1000, overlap=40, batch_size=8, num_workers=4,
                   saved_models=[], model_names="", means=[[0.485, 0.456, 0.406]], stds=[[0.229, 0.224, 0.225]],
                   n_classes=3, pixel_buffer=0, debug=False, model_states=None, verify_images=False, 
-                  only_use_these_models_index=None, crs="EPSG:25832"):
+                  only_use_these_models_index=None, crs="EPSG:25832", height_modes=None):
     """
     Core function to process a list of images using an ensemble of models and create a combined output.
     The models are loaded and processed one by one to save GPU memory.
 
     Parameters:
     -----------
+    height_modes : list of str, optional
+        One entry per model: "raw" (DSM/DTM as stored, default) or "ndsm" (height above ground +
+        per-patch centred DTM). Must match the height_mode each model was trained with; see
+        ML_sdfi_fastai2/height_channels.py. JSON key: "height_modes".
     image_paths : list of str
         List of paths to input images
     bounds : tuple
@@ -233,6 +245,15 @@ def process_images(image_paths, data_folders, channels, bounds, resolution=None,
 
         create_data_loader_start  = time.time()
 
+        # Height handling this model was trained with ("raw" unless the config says otherwise)
+        height_mode = height_mode_for_model(height_modes, idx)
+        dtm_idx = None
+        if height_mode != "raw":
+            from ML_sdfi_fastai2 import height_channels
+            height_channels.validate_height_mode(height_mode)
+            _, dtm_idx = height_channels.find_height_channels(data_folders[idx], channels[idx])
+            print(f"model {idx+1} uses height_mode={height_mode}")
+
         # Prepare dataloader for the current model
         dataloader = prepare_dataloader(
             image_paths,
@@ -244,7 +265,8 @@ def process_images(image_paths, data_folders, channels, bounds, resolution=None,
             patch_size,
             overlap,
             bounds,
-            pixel_buffer
+            pixel_buffer,
+            height_mode=height_mode,
         )
         print("crating dataloader took: "+str(time.time()-create_data_loader_start))
 
@@ -263,6 +285,7 @@ def process_images(image_paths, data_folders, channels, bounds, resolution=None,
             merge_queue,
             target_width,
             target_height,
+            dtm_idx=dtm_idx,
         )
         print("running inference with model: "+str(saved_models[idx])+ " , took: "+str(time.time()-run_inference_start))
 
@@ -412,7 +435,7 @@ def initialize_merge_process(n_channels, target_height, target_width):
 
 
 def prepare_dataloader(image_paths, data_folders, channels, label_paths, batch_size, num_workers,
-                     patch_size, overlap, shape_bounds, pixel_buffer):
+                     patch_size, overlap, shape_bounds, pixel_buffer, height_mode="raw"):
     """Prepare the dataloader with the specified parameters"""
     dataloader = get_dataloader(
         image_paths, data_folders, channels, label_paths,
@@ -421,9 +444,27 @@ def prepare_dataloader(image_paths, data_folders, channels, label_paths, batch_s
         patch_size=patch_size,
         overlap=overlap,
         shape_bounds=shape_bounds,
-        pixel_buffer=pixel_buffer
+        pixel_buffer=pixel_buffer,
+        height_mode=height_mode,
     )
     return dataloader
+
+
+def normalize_batch(images, model_mean, model_std, dtm_idx=None):
+    """
+    Turn a raw batch (batch, channels, h, w) from the dataloader into what the model was trained on.
+
+    Same steps, in the same order, as the batch transforms of the training loader
+    (ML_sdfi_fastai2 sdfi_dataset.py): centre the DTM per patch ("ndsm" models only, dtm_idx set),
+    divide by 255, subtract the mean and divide by the std.
+    """
+    if dtm_idx is not None:
+        from ML_sdfi_fastai2 import height_channels
+        images = height_channels.centre_dtm(images, dtm_idx)
+    images = images / 255.0
+    mean_tensor = torch.tensor(model_mean, dtype=images.dtype, device=images.device).view(1, -1, 1, 1)
+    std_tensor = torch.tensor(model_std, dtype=images.dtype, device=images.device).view(1, -1, 1, 1)
+    return (images - mean_tensor) / std_tensor
 
 
 def patch_window_per_image(dataset):
@@ -446,7 +487,7 @@ def patch_window_per_image(dataset):
 
 
 def run_inference_and_accumulate(dataloader, learner, device, model_mean, model_std, dst_transform, dst_crs,
-                             merge_queue, target_width, target_height, verbose=False):
+                             merge_queue, target_width, target_height, verbose=False, dtm_idx=None):
     """
     Process batches from a single dataloader through its corresponding model.
     The reprojected probabilities for each image are submitted to the merge_queue
@@ -503,11 +544,9 @@ def run_inference_and_accumulate(dataloader, learner, device, model_mean, model_
             # If the dataloader is exhausted, we're done with this model's processing.
             break
 
-        images = batch["image"].to(device, non_blocking=True) / 255.0
-        # Normalization using the specific mean and std for this model
-        mean_tensor = torch.tensor(model_mean).view(1, -1, 1, 1).to(device)
-        std_tensor = torch.tensor(model_std).view(1, -1, 1, 1).to(device)
-        normalized_images = (images - mean_tensor) / std_tensor
+        images = batch["image"].to(device, non_blocking=True)
+        # Normalization using the specific mean and std (and height mode) for this model
+        normalized_images = normalize_batch(images, model_mean, model_std, dtm_idx=dtm_idx)
 
         with torch.no_grad():
             preds = learner.model(normalized_images)  # Logits output
