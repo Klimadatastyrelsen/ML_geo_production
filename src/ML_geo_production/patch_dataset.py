@@ -11,9 +11,32 @@ from rasterio.transform import from_origin
 import geopandas as gpd
 
 
+NODATA_BELOW = -100.0  # same threshold as ML_sdfi_fastai2.height_channels
+HEIGHT_NODATA = -9999.0  # marker for missing heights, below NODATA_BELOW
+
+
+def prepare_height_channels(patch, height_mode, data_folders, channels):
+    """
+    No-data and height handling for one float32 patch (channels, h, w), in place.
+
+    "raw" (default): no-data values (below -100, typically -9999) become 0, as in training.
+    "ndsm": DSM becomes height above ground; see ML_sdfi_fastai2/height_channels.py. The second
+    half of that mode (centring the DTM per patch) is done on the batch in process_images.py.
+    """
+    if not height_mode or str(height_mode).lower() == "raw":
+        patch[patch < NODATA_BELOW] = 0
+        return patch
+    # Imported here so that models in "raw" mode do not need ML_sdfi_fastai2 installed.
+    from ML_sdfi_fastai2 import height_channels
+    height_channels.validate_height_mode(height_mode)
+    dsm_idx, dtm_idx = height_channels.find_height_channels(data_folders, channels)
+    return height_channels.to_height_above_ground(patch, dsm_idx, dtm_idx)
+
+
 class LargeImageDataset(Dataset):
-    def __init__(self, image_paths, data_folders, channels, label_paths=None, patch_size=1000, overlap=40, shape_bounds=None, pixel_buffer=0):
+    def __init__(self, image_paths, data_folders, channels, label_paths=None, patch_size=1000, overlap=40, shape_bounds=None, pixel_buffer=0, height_mode="raw"):
         """
+          height_mode: "raw" or "ndsm"; must be the mode the model was trained with.
         Parameters:
           image_paths: list of image file paths (used to derive metadata and filenames).
           data_folders: list of folder names containing geotiff images. The full path is computed as Path(image_path).parent / folder_name.
@@ -27,6 +50,8 @@ class LargeImageDataset(Dataset):
         self.image_paths = image_paths
         self.data_folders = data_folders
         self.channels = channels
+        self.height_mode = height_mode
+        self.keep_height_nodata = bool(height_mode) and str(height_mode).lower() != "raw"
         self.label_paths = label_paths
         self.patch_size = patch_size
         self.overlap = overlap
@@ -149,10 +174,17 @@ class LargeImageDataset(Dataset):
                     ch_indexes = [ch + 1 for ch in self.channels[folder_idx]]
                     # Important: Set boundless=False to prevent mirroring at the edges
                     data_patch = src.read(indexes=ch_indexes, window=window, boundless=False, fill_value=0).astype(np.float32)
+                    if self.keep_height_nodata and src.nodata is not None and ("DSM" in folder_name.upper() or "DTM" in folder_name.upper()):
+                        # fill_value=0 above turns declared no-data into 0, which is indistinguishable from
+                        # sea level. "ndsm" mode needs to know where heights are missing, so mark them again.
+                        missing = src.read_masks(indexes=ch_indexes, window=window, boundless=False) == 0
+                        data_patch[missing] = HEIGHT_NODATA
                     patch_list.append(data_patch)
         
         # Concatenate along the channel axis.
         merged_patch = np.concatenate(patch_list, axis=0)
+        # Same height/no-data handling as the training loader (ML_sdfi_fastai2 ImageBlockReplacement.py).
+        merged_patch = prepare_height_channels(merged_patch, self.height_mode, self.data_folders, self.channels)
         
         # Compute patch transform correctly preserving rotation
         transform_patch = rasterio.Affine(
@@ -197,9 +229,9 @@ def custom_collate_fn(batch):
 
 
 def get_dataloader(image_paths, data_folders, channels, label_paths=None, batch_size=8, num_workers=4, patch_size=1000, overlap=40, 
-                   shape_bounds=None, pixel_buffer=0, prefetch_factor=2):
+                   shape_bounds=None, pixel_buffer=0, prefetch_factor=2, height_mode="raw"):
     dataset = LargeImageDataset(image_paths, data_folders, channels, label_paths, patch_size=patch_size, overlap=overlap,
-                               shape_bounds=shape_bounds, pixel_buffer=pixel_buffer)
+                               shape_bounds=shape_bounds, pixel_buffer=pixel_buffer, height_mode=height_mode)
     # torch rejects prefetch_factor when num_workers is 0, so num_workers=0 (everything in the
     # main process, useful when the workers hang on slow network storage) needs it left out
     extra_kwargs = {"prefetch_factor": prefetch_factor} if num_workers > 0 else {}

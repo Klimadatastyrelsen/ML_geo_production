@@ -116,11 +116,18 @@ def resolve_benchmark_images(cfg):
 
 
 def reproject_label_to_pred_grid(label_path, pred_shape, pred_transform, pred_crs):
-    """Reproject label band 1 onto the prediction grid (nearest-neighbor)."""
+    """Reproject label band 1 onto the prediction grid (nearest-neighbor).
+
+    Some BEF labels are stored as a local CRS on the same metre grid as the image
+    (LOCAL_CS named ETRS89 / UTM zone 32N). PROJ has no transform from that CRS, so
+    a label with no EPSG code is read as the prediction CRS.
+    """
     with rasterio.open(label_path) as src:
         src_data = src.read(1)
         src_transform = src.transform
         src_crs = src.crs
+        if src_crs is None or src_crs.to_epsg() is None:
+            src_crs = pred_crs
 
     dst = np.zeros(pred_shape, dtype=np.int64)
     reproject(

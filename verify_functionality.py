@@ -63,6 +63,24 @@ def main():
         log_message(LOG_PATH, f"CUDA_UNAVAILABLE: {type(exc).__name__}: {exc}")
         return 1
 
+    # Production must feed a model the same tensor as training did. The check lives in ML_sdfi_fastai2
+    # (it needs the training loader) and covers patch_dataset.py and process_images.normalize_batch here.
+    parity_script = repo_root.parent / "ML_sdfi_fastai2" / "verify_pipeline_parity.py"
+    if parity_script.is_file():
+        log_section(LOG_PATH, "=== ML_sdfi_fastai2/verify_pipeline_parity.py ===")
+        ret = stream_run(
+            f"{sys.executable} -W ignore {parity_script.name}",
+            LOG_PATH,
+            cwd=parity_script.parent,
+            env=env_geotiff,
+            timeout=600,
+        )
+        log_message(LOG_PATH, f"Exit code: {ret}")
+        if ret != 0:
+            return ret
+    else:
+        log_section(LOG_PATH, f"=== pipeline parity SKIPPED: {parity_script} not found ===")
+
     models_dir = resolve_models_dir(repo_root)
     log_section(LOG_PATH, f"=== models directory: {models_dir} ===")
 
